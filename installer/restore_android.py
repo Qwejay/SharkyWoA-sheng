@@ -32,6 +32,11 @@ import patch_dualboot  # noqa: E402
 
 FOREIGN_PART_NAMES = ("esp", "win", "linux", "ubuntu", "swap", "winpe", "rootfs", "windows", "efi", "msdos")
 DUAL_PART_NAMES = ("winesp", "winstage", "win11")
+# Track-A triple-boot: the unified 33-partition / 64-entry LUN 0 GPT places
+# UniXNU's macOS root partition after win11. It is NOT an official SharkyWoA
+# partition, so accept it ONLY in dual mode; single / restore paths stay
+# fail-closed on any foreign large partition.
+TRIPLE_PART_NAMES = ("unixnu",)
 OFFICIAL_LUN0_NAMES = frozenset(name for name, *_ in gen_dual_gpt.OFFICIAL_PARTS_1_28) | {"userdata"}
 # ABL's getvar all combines UFS LUNs without LUN numbers. Use exact names from
 # sheng OS3.0.306.0.WNXCNXM gpt_main1..5 / rawprogram1..5 even for small entries.
@@ -253,7 +258,7 @@ def check_getvar_all_no_foreign_parts(
 
     allowed_names = OFFICIAL_LUN0_NAMES | KNOWN_STOCK_NON_LUN0_NAMES
     if allow_dual:
-        allowed_names |= set(DUAL_PART_NAMES)
+        allowed_names |= set(DUAL_PART_NAMES) | set(TRIPLE_PART_NAMES)
     parsed_sizes: dict[str, int] = {}
     for line in combined.splitlines():
         m = part_re.match(line)
@@ -473,6 +478,22 @@ def verify_mode_partitions(
             if st != VarState.PRESENT:
                 raise RuntimeError(f"Required Dual-Boot partition '{p}' not verified (state={st.value}): {raw}")
             sizes[p] = sz
+        # Optional UniXNU root partition on the Track-A unified GPT. Fail closed
+        # on contradictory fastboot evidence instead of silently ignoring it.
+        st_un, un_sz, raw_un = fb_get_hex_size(fb, serial, "unixnu")
+        if st_un == VarState.ERROR:
+            raise RuntimeError(f"Fastboot query error checking optional 'unixnu': {raw_un}")
+        if st_un == VarState.PRESENT:
+            if un_sz < 64 * 1024**3:
+                raise RuntimeError(
+                    f"Implausible unixnu size ({un_sz:#x} B); expected >= 64 GiB UniXNU root partition"
+                )
+            sizes["unixnu"] = un_sz
+        elif "unixnu" in all_sizes:
+            raise RuntimeError(
+                "Conflicting partition-size for 'unixnu': present in 'getvar all' but absent "
+                "from individual getvar! Refusing to verify a custom layout."
+            )
         _cross_check_getvar_all(all_sizes, {**anchors, **sizes}, "dual-boot verification")
         # Validate full SharkyWoA Dual-Boot geometry (rejects impossible sizes like 0x1!)
         computed_total = gen_dual_gpt.compute_stock_userdata_bytes(
@@ -511,9 +532,11 @@ def verify_mode_partitions(
                     f"Post-repartition win11 size mismatch: got {actual_win_gb} GiB ({sizes['win11']:#x} B), "
                     f"expected {expected_win_gb} GiB!"
                 )
+        triple_note = f", unixnu={sizes['unixnu']:#x} (Track-A triple-boot)" if "unixnu" in sizes else ""
         print(
             f"[OK] Verified Dual-Boot layout: userdata={sizes['userdata']:#x}, "
-            f"winesp={sizes['winesp']:#x}, winstage={sizes['winstage']:#x}, win11={sizes['win11']:#x}",
+            f"winesp={sizes['winesp']:#x}, winstage={sizes['winstage']:#x}, win11={sizes['win11']:#x}"
+            f"{triple_note}",
             flush=True,
         )
     elif mode == "single":

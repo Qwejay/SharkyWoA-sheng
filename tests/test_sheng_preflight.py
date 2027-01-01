@@ -132,6 +132,44 @@ class ShengPreflight(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             restore.verify_mode_partitions(ShengFastboot(sizes), "S", "dual")
 
+    def test_track_a_unixnu_allowed_only_in_dual(self):
+        """The unified 33-partition GPT's macOS partition must not weaken fail-closed checks."""
+        extra = f"partition-size:unixnu: {128 * GiB:#x}\n"
+        sizes = self.parse(extra, allow_dual=True)
+        self.assertEqual(sizes["unixnu"], 128 * GiB)
+        with self.assertRaisesRegex(RuntimeError, "unrecognized large"):
+            self.parse(extra, allow_dual=False)
+        # Still foreign in every mode (never in OFFICIAL_LUN0_NAMES).
+        self.assertNotIn("unixnu", restore.OFFICIAL_LUN0_NAMES)
+
+    def test_track_a_verify_mode_with_unixnu(self):
+        """`--repartition no --mode dual` accepts the Track-A unified layout."""
+        # USERDATA_FIRST_LBA is 64 sectors past a 256-sector boundary, so the
+        # unified GPT aligns userdata end by trimming 64 sectors (256 KiB).
+        track_a_userdata = 192 * GiB - (gpt.USERDATA_FIRST_LBA % 256) * gpt.LBS
+        sizes = stock_sizes(track_a_userdata)
+        sizes.update(winesp=300 * MiB, winstage=9 * GiB,
+                     win11=128 * GiB + gpt.LBS, unixnu=128 * GiB)
+        with redirect_stdout(io.StringIO()) as out:
+            restore.verify_mode_partitions(ShengFastboot(sizes), "S", "dual")
+        self.assertIn("Track-A triple-boot", out.getvalue())
+
+    def test_track_a_unixnu_contradiction_rejected(self):
+        """getvar all sees unixnu but individual getvar denies it -> fail closed."""
+        track_a_userdata = 192 * GiB - (gpt.USERDATA_FIRST_LBA % 256) * gpt.LBS
+        sizes = stock_sizes(track_a_userdata)
+        sizes.update(winesp=300 * MiB, winstage=9 * GiB,
+                     win11=128 * GiB + gpt.LBS, unixnu=128 * GiB)
+
+        class HideUnixnu(ShengFastboot):
+            def run(self, args, timeout_s):
+                if args[:3] == ["-s", "S", "getvar"] and args[3] == "partition-size:unixnu":
+                    return 1, "", "getvar:partition-size:unixnu FAILED (remote: 'GetVar Variable Not found')\n"
+                return super().run(args, timeout_s)
+
+        with self.assertRaisesRegex(RuntimeError, "Conflicting partition-size for 'unixnu'"):
+            restore.verify_mode_partitions(HideUnixnu(sizes), "S", "dual")
+
     def test_stock_dual_restore_and_resize(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             for gib in (105, 224, 462, 938):  # representative 128/256/512 GB and 1 TB
